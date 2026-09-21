@@ -49,6 +49,8 @@
 
 #include <filters/filter_base.hpp>
 
+#include <mutex>
+
 #include <tf2/transform_datatypes.h>
 #include <tf2_ros/transform_listener.h>
 #include <sensor_msgs/msg/laser_scan.hpp>
@@ -73,12 +75,12 @@ class LaserScanBoxFilter : public filters::FilterBase<sensor_msgs::msg::LaserSca
       up_and_running_ = true;
       double min_x, min_y, min_z, max_x, max_y, max_z;
       bool box_frame_set = getParam("box_frame", box_frame_);
-      bool x_max_set = getParam("max_x", max_x);
-      bool y_max_set = getParam("max_y", max_y);
-      bool z_max_set = getParam("max_z", max_z);
-      bool x_min_set = getParam("min_x", min_x);
-      bool y_min_set = getParam("min_y", min_y);
-      bool z_min_set = getParam("min_z", min_z);
+      bool x_max_set = getParam("max_x", max_x, false);
+      bool y_max_set = getParam("max_y", max_y, false);
+      bool z_max_set = getParam("max_z", max_z, false);
+      bool x_min_set = getParam("min_x", min_x, false);
+      bool y_min_set = getParam("min_y", min_y, false);
+      bool z_min_set = getParam("min_z", min_z, false);
 
       max_.setX(max_x);
       max_.setY(max_y);
@@ -88,8 +90,12 @@ class LaserScanBoxFilter : public filters::FilterBase<sensor_msgs::msg::LaserSca
       min_.setZ(min_z);
 
       bool invert = false;
-      getParam("invert", invert);
+      getParam("invert", invert, false);
       remove_box_points_ = not invert;
+
+      // the box can be resized at runtime (e.g. larger while the AMR carries a load)
+      post_set_parameters_callback_handle_ = params_interface_->add_post_set_parameters_callback(
+        std::bind(&LaserScanBoxFilter::parametersChanged, this, std::placeholders::_1));
 
       if (!box_frame_set)
       {
@@ -165,6 +171,7 @@ class LaserScanBoxFilter : public filters::FilterBase<sensor_msgs::msg::LaserSca
         return false;
       }
 
+      std::lock_guard<std::mutex> lock(box_mutex_);
       sensor_msgs::PointCloud2ConstIterator<int> iter_i(laser_cloud, "index");
       sensor_msgs::PointCloud2ConstIterator<float> iter_x(laser_cloud, "x");
       sensor_msgs::PointCloud2ConstIterator<float> iter_y(laser_cloud, "y");
@@ -200,6 +207,39 @@ class LaserScanBoxFilter : public filters::FilterBase<sensor_msgs::msg::LaserSca
     }
 
   private:
+    void parametersChanged(const std::vector<rclcpp::Parameter> &parameters)
+    {
+      const std::string &prefix = getParamPrefix();
+      std::lock_guard<std::mutex> lock(box_mutex_);
+      for (const auto &parameter : parameters)
+      {
+        const std::string &name = parameter.get_name();
+        if (name.rfind(prefix, 0) != 0)
+        {
+          continue;
+        }
+        const std::string key = name.substr(prefix.size());
+        if (key == "invert" && parameter.get_type() == rclcpp::ParameterType::PARAMETER_BOOL)
+        {
+          remove_box_points_ = not parameter.as_bool();
+          continue;
+        }
+        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+        {
+          continue;
+        }
+        const double value = parameter.as_double();
+        if (key == "max_x") max_.setX(value);
+        else if (key == "max_y") max_.setY(value);
+        else if (key == "max_z") max_.setZ(value);
+        else if (key == "min_x") min_.setX(value);
+        else if (key == "min_y") min_.setY(value);
+        else if (key == "min_z") min_.setZ(value);
+        else continue;
+        RCLCPP_INFO(get_logger(), "%s set to %.3f", name.c_str(), value);
+      }
+    }
+
     bool inBox(Point &point)
     {
       return point.x() < max_.x() && point.x() > min_.x() &&
@@ -218,6 +258,8 @@ class LaserScanBoxFilter : public filters::FilterBase<sensor_msgs::msg::LaserSca
 
     // defines two opposite corners of the box
     Point min_, max_;
+    std::mutex box_mutex_;
+    rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_parameters_callback_handle_;
     bool up_and_running_;
   };
 
